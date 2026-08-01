@@ -5,10 +5,11 @@ Este script:
 1. Carrega dataset de avaliação de arquivo .jsonl (datasets/bug_to_user_story.jsonl)
 2. Cria/atualiza dataset no LangSmith
 3. Puxa prompts otimizados do LangSmith Hub (fonte única de verdade)
-4. Executa prompts contra o dataset
+4. Executa os prompts contra o dataset via LangSmith Evaluation API (evaluate)
 5. Calcula 5 métricas (Helpfulness, Correctness, F1-Score, Clarity, Precision)
-6. Publica resultados no dashboard do LangSmith
-7. Exibe resumo no terminal
+6. Publica cada score como feedback de um EXPERIMENTO no LangSmith
+   (visível em Datasets & Testing > <dataset> > Experiments)
+7. Exibe resumo no terminal com o link do experimento
 
 Suporta múltiplos providers de LLM:
 - OpenAI (gpt-4o, gpt-4o-mini)
@@ -20,16 +21,22 @@ Configure o provider no arquivo .env através da variável LLM_PROVIDER.
 import os
 import sys
 import json
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from pathlib import Path
 from dotenv import load_dotenv
-from langsmith import Client
+from langsmith import Client, evaluate
 from langchain import hub
 from langchain_core.prompts import ChatPromptTemplate
 from utils import check_env_vars, format_score, print_section_header, get_llm as get_configured_llm
 from metrics import evaluate_f1_score, evaluate_clarity, evaluate_precision
 
 load_dotenv()
+
+# Métricas publicadas no LangSmith (ordem usada no resumo do terminal)
+METRIC_KEYS = ["helpfulness", "correctness", "f1_score", "clarity", "precision"]
+
+# Score mínimo exigido pela atividade
+THRESHOLD = 0.8
 
 
 def get_llm():
@@ -140,118 +147,184 @@ def pull_prompt_from_langsmith(prompt_name: str) -> ChatPromptTemplate:
         raise
 
 
-def evaluate_prompt_on_example(
-    prompt_template: ChatPromptTemplate,
-    example: Any,
-    llm: Any
-) -> Dict[str, Any]:
-    try:
-        inputs = example.inputs if hasattr(example, 'inputs') else {}
-        outputs = example.outputs if hasattr(example, 'outputs') else {}
+def extract_question(inputs: Dict[str, Any]) -> str:
+    """Extrai o texto de entrada do exemplo, independente do nome do campo."""
+    if not isinstance(inputs, dict):
+        return "N/A"
 
-        chain = prompt_template | llm
+    return inputs.get("question", inputs.get("bug_report", inputs.get("pr_title", "N/A")))
 
+
+def build_target(prompt_template: ChatPromptTemplate, llm: Any):
+    """
+    Cria a função-alvo executada pelo LangSmith para cada exemplo do dataset.
+
+    O retorno desta função é gravado como `outputs` da run dentro do experimento.
+    """
+    chain = prompt_template | llm
+
+    def bug_to_user_story(inputs: Dict[str, Any]) -> Dict[str, Any]:
         response = chain.invoke(inputs)
-        answer = response.content
+        return {"answer": response.content}
 
-        reference = outputs.get("reference", "") if isinstance(outputs, dict) else ""
+    return bug_to_user_story
 
-        if isinstance(inputs, dict):
-            question = inputs.get("question", inputs.get("bug_report", inputs.get("pr_title", "N/A")))
-        else:
-            question = "N/A"
 
+def custom_metrics_evaluator(
+    inputs: Dict[str, Any],
+    outputs: Dict[str, Any],
+    reference_outputs: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Evaluator LLM-as-Judge registrado no LangSmith.
+
+    Executa as 3 métricas base de metrics.py e deriva Helpfulness/Correctness,
+    devolvendo os 5 scores como feedbacks separados do experimento. O campo
+    `comment` carrega o reasoning do avaliador, visível na UI do LangSmith.
+    """
+    question = extract_question(inputs)
+    answer = outputs.get("answer", "") if isinstance(outputs, dict) else ""
+    reference = reference_outputs.get("reference", "") if isinstance(reference_outputs, dict) else ""
+
+    if not answer:
         return {
-            "answer": answer,
-            "reference": reference,
-            "question": question
+            "results": [
+                {"key": key, "score": 0.0, "comment": "Resposta vazia — o prompt não gerou output"}
+                for key in METRIC_KEYS
+            ]
         }
 
-    except Exception as e:
-        print(f"      ⚠️  Erro ao avaliar exemplo: {e}")
-        import traceback
-        print(f"      Traceback: {traceback.format_exc()}")
-        return {
-            "answer": "",
-            "reference": "",
-            "question": ""
-        }
+    f1 = evaluate_f1_score(question, answer, reference)
+    clarity = evaluate_clarity(question, answer, reference)
+    precision = evaluate_precision(question, answer, reference)
+
+    helpfulness = (clarity["score"] + precision["score"]) / 2
+    correctness = (f1["score"] + precision["score"]) / 2
+
+    return {
+        "results": [
+            {
+                "key": "helpfulness",
+                "score": round(helpfulness, 4),
+                "comment": "Métrica derivada: média de Clarity e Precision",
+            },
+            {
+                "key": "correctness",
+                "score": round(correctness, 4),
+                "comment": "Métrica derivada: média de F1-Score e Precision",
+            },
+            {
+                "key": "f1_score",
+                "score": f1["score"],
+                "comment": f"Precision: {f1['precision']} | Recall: {f1['recall']} | {f1['reasoning']}",
+            },
+            {
+                "key": "clarity",
+                "score": clarity["score"],
+                "comment": clarity["reasoning"],
+            },
+            {
+                "key": "precision",
+                "score": precision["score"],
+                "comment": precision["reasoning"],
+            },
+        ]
+    }
+
+
+def aggregate_scores(results: Any) -> Dict[str, float]:
+    """Calcula a média de cada métrica a partir dos feedbacks do experimento."""
+    collected: Dict[str, List[float]] = {key: [] for key in METRIC_KEYS}
+
+    for row in results:
+        evaluation_results = row.get("evaluation_results") or {}
+
+        for feedback in evaluation_results.get("results", []):
+            if feedback.key in collected and feedback.score is not None:
+                collected[feedback.key].append(float(feedback.score))
+
+    return {
+        key: round(sum(scores) / len(scores), 4) if scores else 0.0
+        for key, scores in collected.items()
+    }
+
+
+def get_experiment_url(client: Client, experiment_name: str) -> Optional[str]:
+    """Retorna o link direto do experimento no LangSmith."""
+    try:
+        return client.read_project(project_name=experiment_name).url
+    except Exception:
+        return None
 
 
 def evaluate_prompt(
     prompt_name: str,
     dataset_name: str,
     client: Client
-) -> Dict[str, float]:
+) -> Dict[str, Any]:
     print(f"\n🔍 Avaliando: {prompt_name}")
 
     try:
         prompt_template = pull_prompt_from_langsmith(prompt_name)
-
-        examples = list(client.list_examples(dataset_name=dataset_name))
-        print(f"   Dataset: {len(examples)} exemplos")
-
         llm = get_llm()
 
-        f1_scores = []
-        clarity_scores = []
-        precision_scores = []
+        provider = os.getenv("LLM_PROVIDER", "openai")
+        llm_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+        eval_model = os.getenv("EVAL_MODEL", "gpt-4o")
+        max_concurrency = int(os.getenv("MAX_CONCURRENCY", "4"))
 
-        print("   Avaliando exemplos...")
+        print("   Executando experimento no LangSmith...")
 
-        for i, example in enumerate(examples, 1):
-            result = evaluate_prompt_on_example(prompt_template, example, llm)
-
-            if result["answer"]:
-                f1 = evaluate_f1_score(result["question"], result["answer"], result["reference"])
-                clarity = evaluate_clarity(result["question"], result["answer"], result["reference"])
-                precision = evaluate_precision(result["question"], result["answer"], result["reference"])
-
-                f1_scores.append(f1["score"])
-                clarity_scores.append(clarity["score"])
-                precision_scores.append(precision["score"])
-
-                print(f"      [{i}/{len(examples)}] F1:{f1['score']:.2f} Clarity:{clarity['score']:.2f} Precision:{precision['score']:.2f}")
-
-        avg_f1 = sum(f1_scores) / len(f1_scores) if f1_scores else 0.0
-        avg_clarity = sum(clarity_scores) / len(clarity_scores) if clarity_scores else 0.0
-        avg_precision = sum(precision_scores) / len(precision_scores) if precision_scores else 0.0
-
-        avg_helpfulness = (avg_clarity + avg_precision) / 2
-        avg_correctness = (avg_f1 + avg_precision) / 2
+        results = evaluate(
+            build_target(prompt_template, llm),
+            data=dataset_name,
+            evaluators=[custom_metrics_evaluator],
+            experiment_prefix=prompt_name.split("/")[-1],
+            description=(
+                f"Avaliação LLM-as-Judge do prompt '{prompt_name}' "
+                f"({provider}/{llm_model}, juiz: {eval_model})"
+            ),
+            metadata={
+                "prompt": prompt_name,
+                "llm_provider": provider,
+                "llm_model": llm_model,
+                "eval_model": eval_model,
+                "threshold": THRESHOLD,
+            },
+            max_concurrency=max_concurrency,
+            client=client,
+        )
 
         return {
-            "helpfulness": round(avg_helpfulness, 4),
-            "correctness": round(avg_correctness, 4),
-            "f1_score": round(avg_f1, 4),
-            "clarity": round(avg_clarity, 4),
-            "precision": round(avg_precision, 4)
+            "scores": aggregate_scores(results),
+            "experiment_name": results.experiment_name,
+            "experiment_url": get_experiment_url(client, results.experiment_name),
         }
 
     except Exception as e:
         print(f"   ❌ Erro na avaliação: {e}")
         return {
-            "helpfulness": 0.0,
-            "correctness": 0.0,
-            "f1_score": 0.0,
-            "clarity": 0.0,
-            "precision": 0.0
+            "scores": {key: 0.0 for key in METRIC_KEYS},
+            "experiment_name": None,
+            "experiment_url": None,
         }
 
 
-def display_results(prompt_name: str, scores: Dict[str, float]) -> bool:
+def display_results(prompt_name: str, result: Dict[str, Any]) -> bool:
+    scores = result["scores"]
+
     print("\n" + "=" * 50)
     print(f"Prompt: {prompt_name}")
     print("=" * 50)
 
     print("\nMétricas Derivadas:")
-    print(f"  - Helpfulness: {format_score(scores['helpfulness'], threshold=0.8)}")
-    print(f"  - Correctness: {format_score(scores['correctness'], threshold=0.8)}")
+    print(f"  - Helpfulness: {format_score(scores['helpfulness'], threshold=THRESHOLD)}")
+    print(f"  - Correctness: {format_score(scores['correctness'], threshold=THRESHOLD)}")
 
     print("\nMétricas Base:")
-    print(f"  - F1-Score: {format_score(scores['f1_score'], threshold=0.8)}")
-    print(f"  - Clarity: {format_score(scores['clarity'], threshold=0.8)}")
-    print(f"  - Precision: {format_score(scores['precision'], threshold=0.8)}")
+    print(f"  - F1-Score: {format_score(scores['f1_score'], threshold=THRESHOLD)}")
+    print(f"  - Clarity: {format_score(scores['clarity'], threshold=THRESHOLD)}")
+    print(f"  - Precision: {format_score(scores['precision'], threshold=THRESHOLD)}")
 
     average_score = sum(scores.values()) / len(scores)
 
@@ -259,17 +332,22 @@ def display_results(prompt_name: str, scores: Dict[str, float]) -> bool:
     print(f"📊 MÉDIA GERAL: {average_score:.4f}")
     print("-" * 50)
 
-    all_above_threshold = all(score >= 0.8 for score in scores.values())
-    passed = all_above_threshold and average_score >= 0.8
+    if result.get("experiment_name"):
+        print(f"\n🧪 Experimento LangSmith: {result['experiment_name']}")
+    if result.get("experiment_url"):
+        print(f"🔗 {result['experiment_url']}")
+
+    all_above_threshold = all(score >= THRESHOLD for score in scores.values())
+    passed = all_above_threshold and average_score >= THRESHOLD
 
     if passed:
-        print(f"\n✅ STATUS: APROVADO - Todas as métricas >= 0.8")
+        print(f"\n✅ STATUS: APROVADO - Todas as métricas >= {THRESHOLD}")
     else:
         print(f"\n❌ STATUS: REPROVADO")
-        failed_metrics = [name for name, score in scores.items() if score < 0.8]
+        failed_metrics = [name for name, score in scores.items() if score < THRESHOLD]
         if failed_metrics:
-            print(f"⚠️  Métricas abaixo de 0.8: {', '.join(failed_metrics)}")
-        print(f"⚠️  Média atual: {average_score:.4f} | Necessário: 0.8000")
+            print(f"⚠️  Métricas abaixo de {THRESHOLD}: {', '.join(failed_metrics)}")
+        print(f"⚠️  Média atual: {average_score:.4f} | Necessário: {THRESHOLD:.4f}")
 
     return passed
 
@@ -332,14 +410,15 @@ def main():
         evaluated_count += 1
 
         try:
-            scores = evaluate_prompt(prompt_name, dataset_name, client)
+            result = evaluate_prompt(prompt_name, dataset_name, client)
 
-            passed = display_results(prompt_name, scores)
+            passed = display_results(prompt_name, result)
             all_passed = all_passed and passed
 
             results_summary.append({
                 "prompt": prompt_name,
-                "scores": scores,
+                "scores": result["scores"],
+                "experiment_url": result.get("experiment_url"),
                 "passed": passed
             })
 
@@ -349,13 +428,8 @@ def main():
 
             results_summary.append({
                 "prompt": prompt_name,
-                "scores": {
-                    "helpfulness": 0.0,
-                    "correctness": 0.0,
-                    "f1_score": 0.0,
-                    "clarity": 0.0,
-                    "precision": 0.0
-                },
+                "scores": {key: 0.0 for key in METRIC_KEYS},
+                "experiment_url": None,
                 "passed": False
             })
 
@@ -371,17 +445,23 @@ def main():
     print(f"Aprovados: {sum(1 for r in results_summary if r['passed'])}")
     print(f"Reprovados: {sum(1 for r in results_summary if not r['passed'])}\n")
 
+    print("Experimentos publicados no LangSmith:")
+    for summary in results_summary:
+        url = summary["experiment_url"] or "(não publicado — verifique os erros acima)"
+        print(f"  - {summary['prompt']}: {url}")
+    print()
+
     if all_passed:
-        print("✅ Todos os prompts atingiram todas as métricas >= 0.8!")
-        print(f"\n✓ Confira os resultados em:")
-        print(f"  https://smith.langchain.com/projects/{project_name}")
+        print(f"✅ Todos os prompts atingiram todas as métricas >= {THRESHOLD}!")
+        print(f"\n✓ Confira o dataset e os experimentos em:")
+        print(f"  https://smith.langchain.com/datasets")
         print("\nPróximos passos:")
         print("1. Documente o processo no README.md")
         print("2. Capture screenshots das avaliações")
         print("3. Faça commit e push para o GitHub")
         return 0
     else:
-        print("⚠️  Alguns prompts não atingiram todas as métricas >= 0.8")
+        print(f"⚠️  Alguns prompts não atingiram todas as métricas >= {THRESHOLD}")
         print("\nPróximos passos:")
         print("1. Refatore os prompts com score baixo")
         print("2. Faça push novamente: python src/push_prompts.py")

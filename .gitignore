@@ -45,6 +45,6 @@ ENV/
 *.log
 
 # Project specific
-screenshots/
+# screenshots/ NÃO é ignorado: as evidências da avaliação são parte da entrega (ver README.md)
 results/
 .claude/
